@@ -56,6 +56,18 @@ class IBClient(EWrapper, EClient):
         self.events[req_id] = threading.Event()
         return req_id
 
+    def _bucket(self, req_id: int | str) -> list:
+        """Returns the list accumulator for a request, resetting stale values.
+
+        Must be called while holding data_lock.
+        """
+
+        value = self.data.get(req_id)
+        if not isinstance(value, list):
+            value = []
+            self.data[req_id] = value
+        return value
+
     def end_request(self, req_id: int) -> None:
         """Ends a request."""
 
@@ -72,9 +84,7 @@ class IBClient(EWrapper, EClient):
         if reqId not in self.events:
             return
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].append(details)
+            self._bucket(reqId).append(details)
 
     def contractDetailsEnd(self, reqId: int) -> None:
         """Handles the end of contract details responses."""
@@ -88,9 +98,7 @@ class IBClient(EWrapper, EClient):
         if reqId not in self.events:
             return
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].append(bar)
+            self._bucket(reqId).append(bar)
 
     def historicalDataEnd(self, reqId: int, start: str, end: str) -> None:
         """Handles the end of historical data responses."""
@@ -102,9 +110,7 @@ class IBClient(EWrapper, EClient):
         """Handles historical tick responses for MIDPOINT data."""
 
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].extend(ticks)
+            self._bucket(reqId).extend(ticks)
         if done and reqId in self.events:
             self.events[reqId].set()
 
@@ -112,9 +118,7 @@ class IBClient(EWrapper, EClient):
         """Handles historical tick responses for BID_ASK data."""
 
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].extend(ticks)
+            self._bucket(reqId).extend(ticks)
         if done and reqId in self.events:
             self.events[reqId].set()
 
@@ -122,9 +126,7 @@ class IBClient(EWrapper, EClient):
         """Handles historical tick responses for TRADES data."""
 
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].extend(ticks)
+            self._bucket(reqId).extend(ticks)
         if done and reqId in self.events:
             self.events[reqId].set()
 
@@ -143,9 +145,7 @@ class IBClient(EWrapper, EClient):
         if reqId not in self.events:
             return
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].append(
+            self._bucket(reqId).append(
                 {
                     "under_con_id": underlyingConId,
                     "exchange": exchange,
@@ -203,9 +203,7 @@ class IBClient(EWrapper, EClient):
     ) -> None:
         """Handles position responses."""
         with self.data_lock:
-            if "positions" not in self.data:
-                self.data["positions"] = []
-            self.data["positions"].append(
+            self._bucket("positions").append(
                 {
                     "account": account,
                     "contract": contract,
@@ -226,9 +224,7 @@ class IBClient(EWrapper, EClient):
         """Handles completed order responses."""
 
         with self.data_lock:
-            if "completed_orders" not in self.data:
-                self.data["completed_orders"] = []
-            self.data["completed_orders"].append(
+            self._bucket("completed_orders").append(
                 {
                     "contract": contract,
                     "order": order,
@@ -263,9 +259,7 @@ class IBClient(EWrapper, EClient):
         """Handles scanner data responses."""
 
         with self.data_lock:
-            if reqId not in self.data:
-                self.data[reqId] = []
-            self.data[reqId].append(
+            self._bucket(reqId).append(
                 {
                     "rank": rank,
                     "contract_details": contractDetails,
@@ -291,6 +285,12 @@ class IBClient(EWrapper, EClient):
         advancedOrderRejectJson: str = "",
     ) -> None:
         """Handles errors."""
+
+        # Codes 2100-2199 are informational: TWS keeps serving the request,
+        # so they must not complete it or overwrite accumulated data.
+        if 2100 <= errorCode < 2200:
+            logger.warning(f"{reqId}: [{errorCode}] {errorString}")
+            return
 
         logger.error(f"{reqId}: [{errorCode}] {errorString}")
         if reqId in self.events:
