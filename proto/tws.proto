@@ -27,7 +27,9 @@ service TWSAgent {
   // Portfolio positions
   rpc GetPositions(PositionsRequest) returns (PositionsResponse);
 
-  // Order history
+  // Orders and trades
+  rpc GetOpenOrders(OpenOrdersRequest) returns (OpenOrdersResponse);
+  rpc GetExecutions(ExecutionsRequest) returns (ExecutionsResponse);
   rpc GetCompletedOrders(CompletedOrdersRequest) returns (CompletedOrdersResponse);
 
   // Symbol search
@@ -42,6 +44,9 @@ service TWSAgent {
 
   // Watchlist
   rpc GetWatchlist(WatchlistRequest) returns (WatchlistResponse);
+
+  // Finished-order history, parsed from a Flex statement dropped on disk
+  rpc GetTradeHistory(TradeHistoryRequest) returns (TradeHistoryResponse);
 }
 
 // Connection messages
@@ -258,15 +263,133 @@ message PositionsResponse {
   repeated Position positions = 1;
 }
 
+// Open order messages
+message OpenOrdersRequest {
+  // If true, only orders placed by this client id. Default (false) returns
+  // every open order on the account, including ones placed manually in TWS.
+  // Applied service-side: TWS rejects the per-client request in read-only
+  // mode, so the full snapshot is always fetched and then filtered.
+  bool client_only = 1;
+}
+
+message OpenOrder {
+  // Order IDs
+  int32 order_id = 1;
+  int32 client_id = 2;
+  int64 perm_id = 3;
+  int32 parent_id = 4;   // For child orders (bracket, etc.)
+
+  // Contract info
+  int32 con_id = 5;
+  string symbol = 6;
+  string sec_type = 7;
+  string exchange = 8;
+  string currency = 9;
+  string local_symbol = 10;
+  string trading_class = 11;
+
+  // Order details
+  string action = 12;    // BUY or SELL
+  double total_quantity = 13;
+  string order_type = 14;  // MKT, LMT, STP, etc.
+  double lmt_price = 15;
+  double aux_price = 16;   // Stop price for stop orders
+  double trail_stop_price = 17;
+  double trailing_percent = 18;
+
+  // Live state (from orderStatus)
+  string status = 19;    // Submitted, PreSubmitted, PendingCancel, etc.
+  double filled_quantity = 20;
+  double remaining = 21;
+  double avg_fill_price = 22;
+  double last_fill_price = 23;
+  string why_held = 24;  // e.g. "locate" when TWS is locating shares
+
+  // Metadata
+  string tif = 25;       // Time in force (DAY, GTC, etc.)
+  bool outside_rth = 26;
+  string order_ref = 27; // User reference string
+  string account = 28;
+}
+
+message OpenOrdersResponse {
+  repeated OpenOrder orders = 1;
+}
+
+// Execution (trade fill) messages
+message ExecutionsRequest {
+  // All filters are optional; empty/zero means "no filter on this field".
+  int32 client_id = 1;    // 0 = all clients, including manual TWS trades
+  string account = 2;
+  // Earliest fill. The time is mandatory, the date is not: TWS rejects a
+  // bare "yyyymmdd" with error 10314. Use "yyyymmdd-hh:mm:ss", which TWS
+  // reads as UTC; the spaced "yyyymmdd hh:mm:ss [zone]" form falls back to
+  // TWS local time when the zone is omitted.
+  string time = 3;
+  string symbol = 4;
+  string sec_type = 5;
+  string exchange = 6;
+  string side = 7;        // BUY or SELL
+
+  // Requires TWS server version 200+ (TWS 10.30). Mutually exclusive.
+  int32 last_n_days = 8;
+  repeated string specific_dates = 9;  // YYYYMMDD
+}
+
+// One fill. Fields shared with TradeOrder use the same names, units, and
+// vocabularies so both sources can land in one table -- see TradeOrder.
+message Execution {
+  // Identity
+  string exec_id = 1;
+  string executed_at = 2;  // ISO 8601 UTC
+  string account = 3;
+
+  // Contract info
+  int32 con_id = 4;
+  string symbol = 5;
+  string sec_type = 6;
+  string exchange = 7;
+  string currency = 8;
+  string local_symbol = 9;
+  string trading_class = 10;
+
+  // Fill details. IB reports side as BOT/SLD; normalized to BUY/SELL to match
+  // TradeOrder and the order messages. quantity is always positive.
+  string side = 11;        // BUY or SELL
+  double quantity = 12;    // Quantity on this fill
+  double price = 13;       // Price of this fill
+  double cum_qty = 14;     // Cumulative quantity filled on the order
+  double avg_price = 15;   // Average price across the order
+
+  // Originating order
+  int32 order_id = 16;
+  int32 client_id = 17;
+  int64 perm_id = 18;
+  string order_ref = 19;
+  string model_code = 20;
+  int32 liquidation = 21;
+  int32 last_liquidity = 22;  // 1=added, 2=removed, 3=liquidity routed out
+
+  // Commission (joined from commissionAndFeesReport by exec_id)
+  double commission = 23;
+  string commission_currency = 24;
+  double realized_pnl = 25;
+}
+
+message ExecutionsResponse {
+  repeated Execution executions = 1;
+}
+
 message CompletedOrdersRequest {
   bool api_only = 1;  // If true, return only orders placed via API
 }
 
 message CompletedOrder {
-  // Order IDs
-  int32 order_id = 1;
-  int32 client_id = 2;
-  int32 perm_id = 3;
+  // Order IDs. IB does not send order_id or client_id on this message --
+  // perm_id is the only durable identifier for a completed order.
+  int32 order_id = 1;    // Always 0
+  int32 client_id = 2;   // Always 0
+  int64 perm_id = 3;
 
   // Contract info
   int32 con_id = 4;
@@ -280,12 +403,13 @@ message CompletedOrder {
   string action = 10;        // BUY or SELL
   double total_quantity = 11;
   double filled_quantity = 12;
-  double remaining = 13;
+  double remaining = 13;     // Derived: total_quantity - filled_quantity
 
   // Pricing
   string order_type = 14;    // MKT, LMT, STP, etc.
   double lmt_price = 15;     // Limit price
   double aux_price = 16;     // Aux price (stop price for stop orders)
+  // Not sent by IB on completed orders. Use GetExecutions for fill prices.
   double avg_fill_price = 17;
 
   // Status
@@ -293,15 +417,16 @@ message CompletedOrder {
   string completed_time = 19;     // When order completed
   string completed_status = 20;   // Completed status
 
-  // Commission
+  // Not sent by IB on completed orders. Use GetExecutions for commissions.
   double commission = 21;
   string commission_currency = 22;
 
   // Metadata
   string tif = 23;           // Time in force (DAY, GTC, etc.)
   bool outside_rth = 24;     // Allow outside regular trading hours
-  int32 parent_id = 25;      // For child orders (bracket, etc.)
+  int32 parent_id = 25;      // Always 0; IB sends parent_perm_id instead
   string order_ref = 26;     // User reference string
+  int64 parent_perm_id = 27; // Parent order for brackets, etc.
 }
 
 message CompletedOrdersResponse {
@@ -389,4 +514,96 @@ message WatchlistContract {
 
 message WatchlistResponse {
   repeated WatchlistContract contracts = 1;  // All watchlist contracts
+}
+
+// Trade history messages
+//
+// Served from an IBKR Activity Flex statement (CSV) saved to disk, the same
+// way the watchlist is served from a TWS export. Nothing here touches TWS, so
+// it works with TWS closed and is unaffected by read-only mode. Generate the
+// statement in Client Portal under Performance & Reports > Flex Queries with
+// the Trades section enabled and 'Level of Detail' set to Order.
+message TradeHistoryRequest {
+  string statement_path = 1;  // Optional: override the configured path
+  // levelOfDetail rows to keep. Empty defaults to ORDER (one row per finished
+  // order). Pass "ALL" to keep every row, or EXECUTION for individual fills.
+  string level = 2;
+  string symbol = 3;          // Optional symbol filter
+}
+
+// One finished order.
+//
+// These fields carry the same names, units, and vocabularies as Execution so
+// historical rows and live rows can land in one table:
+//
+//   account  con_id  symbol  sec_type  currency  exchange
+//   side  quantity  price  executed_at
+//   commission  commission_currency  realized_pnl
+//
+// Differences that remain are inherent to the sources: an Execution is one
+// fill and carries exec_id/perm_id, while a TradeOrder is a whole order and
+// carries ib_order_id. Join live to historical on ib_order_id <-> perm_id
+// only after confirming they agree on an overlapping day.
+message TradeOrder {
+  // Identity. At ORDER level IBKR leaves trade_id blank -- ib_order_id is the
+  // populated, unique field, so use it as the dedup key.
+  string account = 1;
+  string trade_id = 2;
+  string ib_order_id = 3;
+
+  // Timing. executed_at and order_time are ISO 8601; IBKR omits the zone, so
+  // they are read as UTC and are only correct if the Flex query is set to UTC.
+  string order_time = 4;
+  string executed_at = 5;
+  string trade_date = 6;       // YYYY-MM-DD
+  string settle_date = 7;      // YYYY-MM-DD
+
+  // Instrument
+  string symbol = 8;
+  int32 con_id = 9;
+  string sec_type = 10;        // STK, OPT, FUT, CASH, ... (IBKR's AssetClass)
+  string description = 11;
+  string isin = 12;
+  string listing_exchange = 13;
+  string exchange = 14;
+  string currency = 15;
+
+  // Fill. IBKR signs Quantity by direction; normalized to a positive
+  // magnitude with side carrying the direction, matching Execution.
+  string side = 16;            // BUY or SELL
+  double quantity = 17;
+  double price = 18;
+  double gross_amount = 19;
+  double proceeds = 20;
+
+  // Costs and result
+  double commission = 21;      // Negative, as IBKR reports it
+  string commission_currency = 22;
+  double taxes = 23;
+  double net_cash = 24;
+  double realized_pnl = 25;
+  double mtm_pnl = 26;
+  double fx_rate_to_base = 27;
+
+  // Order metadata
+  string order_type = 28;      // LMT, MKT, ...
+  string open_close = 29;      // O or C
+  string transaction_type = 30;
+  string notes = 31;
+  string level_of_detail = 32;
+
+  // Derivatives only
+  string underlying_symbol = 33;
+  string put_call = 34;
+  double strike = 35;
+  string expiry = 36;          // YYYYMMDD
+  string multiplier = 37;
+}
+
+message TradeHistoryResponse {
+  repeated TradeOrder orders = 1;
+  string statement_path = 2;   // Which file was read
+  string from_date = 3;        // Statement coverage, YYYYMMDD as IBKR reports
+  string to_date = 4;
+  string when_generated = 5;
 }

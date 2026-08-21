@@ -1,5 +1,9 @@
 """
-Tests for completed orders functionality.
+Tests for order and execution functionality.
+
+GetCompletedOrders is rejected by TWS with error 321 while the API is in
+read-only mode; those tests skip on INTERNAL. GetOpenOrders and GetExecutions
+are served in read-only mode and are expected to succeed.
 """
 
 import grpc
@@ -15,6 +19,101 @@ def connect(grpc_stub):
     response = grpc_stub.Connect(request)
     assert response.success, f"Connection failed: {response.message}"
     yield
+
+
+def test_get_open_orders(grpc_stub, connect):
+    """Test retrieving all open orders, including ones placed in TWS"""
+
+    request = tws_pb2.OpenOrdersRequest(client_only=False)
+    response = grpc_stub.GetOpenOrders(request)
+
+    assert hasattr(response, "orders")
+    assert len(response.orders) >= 0
+
+
+def test_get_open_orders_client_only(grpc_stub, connect):
+    """Test retrieving only orders placed by this client id"""
+
+    all_orders = grpc_stub.GetOpenOrders(tws_pb2.OpenOrdersRequest())
+    client_orders = grpc_stub.GetOpenOrders(tws_pb2.OpenOrdersRequest(client_only=True))
+
+    # This client places no orders, so its subset cannot exceed the full set.
+    assert len(client_orders.orders) <= len(all_orders.orders)
+
+
+def test_open_orders_structure(grpc_stub, connect):
+    """Test that open orders have expected fields and valid types"""
+
+    response = grpc_stub.GetOpenOrders(tws_pb2.OpenOrdersRequest())
+
+    if len(response.orders) == 0:
+        pytest.skip("No open orders on the account")
+
+    order = response.orders[0]
+
+    assert isinstance(order.order_id, int)
+    assert isinstance(order.perm_id, int)
+    assert isinstance(order.con_id, int)
+    assert isinstance(order.symbol, str)
+    assert isinstance(order.order_type, str)
+    assert isinstance(order.outside_rth, bool)
+
+    assert order.action in ["BUY", "SELL", "SSHORT"]
+    assert order.status != ""
+
+    # Unset IB sentinels must be normalized rather than leaked as type maxima.
+    assert order.total_quantity < 1e18
+    assert order.lmt_price < 1e18
+    assert order.aux_price < 1e18
+
+
+def test_get_executions(grpc_stub, connect):
+    """Test retrieving execution reports"""
+
+    response = grpc_stub.GetExecutions(tws_pb2.ExecutionsRequest())
+
+    assert hasattr(response, "executions")
+    assert len(response.executions) >= 0
+
+
+def test_executions_filter_by_symbol(grpc_stub, connect):
+    """Test that the symbol filter is applied by TWS"""
+
+    response = grpc_stub.GetExecutions(tws_pb2.ExecutionsRequest())
+    if len(response.executions) == 0:
+        pytest.skip("No executions in the TWS window")
+
+    symbol = response.executions[0].symbol
+    filtered = grpc_stub.GetExecutions(tws_pb2.ExecutionsRequest(symbol=symbol))
+
+    assert len(filtered.executions) > 0
+    assert all(e.symbol == symbol for e in filtered.executions)
+
+
+def test_executions_structure(grpc_stub, connect):
+    """Test that executions have expected fields and valid types"""
+
+    response = grpc_stub.GetExecutions(tws_pb2.ExecutionsRequest())
+
+    if len(response.executions) == 0:
+        pytest.skip("No executions in the TWS window")
+
+    execution = response.executions[0]
+
+    assert execution.exec_id != ""
+    assert execution.time != ""
+    assert isinstance(execution.con_id, int)
+    assert isinstance(execution.perm_id, int)
+    assert isinstance(execution.symbol, str)
+
+    # IB reports fill side as BOT/SLD; the service normalizes it so live and
+    # historical rows share one vocabulary.
+    assert execution.side in ["BUY", "SELL"]
+    assert execution.quantity > 0
+    assert execution.price > 0
+    assert execution.quantity < 1e18
+    # Timestamps are normalized to ISO 8601 to match TradeOrder.
+    assert "T" in execution.executed_at
 
 
 def test_get_completed_orders(grpc_stub, connect):

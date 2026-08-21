@@ -80,6 +80,16 @@ class TWSAgentStub(object):
                 request_serializer=tws__pb2.PositionsRequest.SerializeToString,
                 response_deserializer=tws__pb2.PositionsResponse.FromString,
                 _registered_method=True)
+        self.GetOpenOrders = channel.unary_unary(
+                '/twsagent.TWSAgent/GetOpenOrders',
+                request_serializer=tws__pb2.OpenOrdersRequest.SerializeToString,
+                response_deserializer=tws__pb2.OpenOrdersResponse.FromString,
+                _registered_method=True)
+        self.GetExecutions = channel.unary_unary(
+                '/twsagent.TWSAgent/GetExecutions',
+                request_serializer=tws__pb2.ExecutionsRequest.SerializeToString,
+                response_deserializer=tws__pb2.ExecutionsResponse.FromString,
+                _registered_method=True)
         self.GetCompletedOrders = channel.unary_unary(
                 '/twsagent.TWSAgent/GetCompletedOrders',
                 request_serializer=tws__pb2.CompletedOrdersRequest.SerializeToString,
@@ -109,6 +119,11 @@ class TWSAgentStub(object):
                 '/twsagent.TWSAgent/GetWatchlist',
                 request_serializer=tws__pb2.WatchlistRequest.SerializeToString,
                 response_deserializer=tws__pb2.WatchlistResponse.FromString,
+                _registered_method=True)
+        self.GetTradeHistory = channel.unary_unary(
+                '/twsagent.TWSAgent/GetTradeHistory',
+                request_serializer=tws__pb2.TradeHistoryRequest.SerializeToString,
+                response_deserializer=tws__pb2.TradeHistoryResponse.FromString,
                 _registered_method=True)
 
 
@@ -177,9 +192,21 @@ class TWSAgentServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def GetCompletedOrders(self, request, context):
-        """Order history
+    def GetOpenOrders(self, request, context):
+        """Orders and trades
         """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetExecutions(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetCompletedOrders(self, request, context):
+        """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -213,6 +240,13 @@ class TWSAgentServicer(object):
 
     def GetWatchlist(self, request, context):
         """Watchlist
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetTradeHistory(self, request, context):
+        """Finished-order history, parsed from a Flex statement dropped on disk
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -266,6 +300,16 @@ def add_TWSAgentServicer_to_server(servicer, server):
                     request_deserializer=tws__pb2.PositionsRequest.FromString,
                     response_serializer=tws__pb2.PositionsResponse.SerializeToString,
             ),
+            'GetOpenOrders': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetOpenOrders,
+                    request_deserializer=tws__pb2.OpenOrdersRequest.FromString,
+                    response_serializer=tws__pb2.OpenOrdersResponse.SerializeToString,
+            ),
+            'GetExecutions': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetExecutions,
+                    request_deserializer=tws__pb2.ExecutionsRequest.FromString,
+                    response_serializer=tws__pb2.ExecutionsResponse.SerializeToString,
+            ),
             'GetCompletedOrders': grpc.unary_unary_rpc_method_handler(
                     servicer.GetCompletedOrders,
                     request_deserializer=tws__pb2.CompletedOrdersRequest.FromString,
@@ -295,6 +339,11 @@ def add_TWSAgentServicer_to_server(servicer, server):
                     servicer.GetWatchlist,
                     request_deserializer=tws__pb2.WatchlistRequest.FromString,
                     response_serializer=tws__pb2.WatchlistResponse.SerializeToString,
+            ),
+            'GetTradeHistory': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetTradeHistory,
+                    request_deserializer=tws__pb2.TradeHistoryRequest.FromString,
+                    response_serializer=tws__pb2.TradeHistoryResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -552,6 +601,60 @@ class TWSAgent(object):
             _registered_method=True)
 
     @staticmethod
+    def GetOpenOrders(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/twsagent.TWSAgent/GetOpenOrders',
+            tws__pb2.OpenOrdersRequest.SerializeToString,
+            tws__pb2.OpenOrdersResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetExecutions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/twsagent.TWSAgent/GetExecutions',
+            tws__pb2.ExecutionsRequest.SerializeToString,
+            tws__pb2.ExecutionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def GetCompletedOrders(request,
             target,
             options=(),
@@ -703,6 +806,33 @@ class TWSAgent(object):
             '/twsagent.TWSAgent/GetWatchlist',
             tws__pb2.WatchlistRequest.SerializeToString,
             tws__pb2.WatchlistResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetTradeHistory(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/twsagent.TWSAgent/GetTradeHistory',
+            tws__pb2.TradeHistoryRequest.SerializeToString,
+            tws__pb2.TradeHistoryResponse.FromString,
             options,
             channel_credentials,
             insecure,

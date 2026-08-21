@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import csv
 import logging
 import os
 import sys
 import threading
+import time
 from concurrent import futures
 from typing import Any
 
@@ -16,11 +18,96 @@ from format import IBFormat
 from pacer import IBPacer
 
 from ibapi.common import WshEventData
+from ibapi.const import UNSET_DECIMAL, UNSET_DOUBLE, UNSET_INTEGER, UNSET_LONG
 from ibapi.contract import Contract, ContractDetails
+from ibapi.execution import ExecutionFilter
 from ibapi.scanner import ScannerSubscription
 
 logger = logging.getLogger("IBService")
 IB = IBClient()
+
+# IB reports absent numeric fields as type-max sentinels rather than null.
+UNSET_VALUES = (UNSET_DOUBLE, UNSET_INTEGER, UNSET_LONG, UNSET_DECIMAL)
+
+
+def _num(value: Any) -> float:
+    """Converts an IB numeric field to float, mapping unset sentinels to 0."""
+
+    if value is None or value in UNSET_VALUES:
+        return 0.0
+    return float(value)
+
+
+# IB spells the trade direction differently across messages. Executions use
+# BOT/SLD while orders use BUY/SELL; normalize on the latter so live and
+# historical rows share one vocabulary.
+SIDES = {"BOT": "BUY", "BUY": "BUY", "SLD": "SELL", "SELL": "SELL"}
+
+
+def _side(value: str) -> str:
+    """Normalizes a trade direction to BUY or SELL."""
+
+    return SIDES.get((value or "").strip().upper(), value)
+
+
+def _iso(value: str) -> str:
+    """Converts an IB datetime to ISO 8601 UTC, passing through on failure."""
+
+    if not value:
+        return ""
+    try:
+        return IBFormat.to_datetime(value)
+    except ValueError:
+        logger.warning(f"Unrecognized datetime format: {value!r}")
+        return value
+
+
+def _csv_float(value: str | None) -> float:
+    """Parses a Flex CSV numeric cell, treating blanks as zero."""
+
+    text = (value or "").strip().replace(",", "")
+    if not text:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _flex_datetime(value: str | None, timezone_name: str = "") -> str:
+    """Converts a Flex 'YYYYMMDD;HHMMSS' timestamp to ISO 8601.
+
+    IBKR omits the zone from the export, so the result is only anchored to UTC
+    when the query's timezone is configured. Without it the value is returned
+    naive rather than being mislabelled as UTC.
+    """
+
+    text = (value or "").strip()
+    if not text:
+        return ""
+
+    date_part, _, time_part = text.partition(";")
+    digits = time_part.replace(":", "")
+    if len(digits) == 6 and digits.isdigit():
+        time_part = f"{digits[0:2]}:{digits[2:4]}:{digits[4:6]}"
+
+    # A zone is only meaningful alongside a time; a date-only value stays a
+    # plain date rather than being anchored to midnight in that zone.
+    if timezone_name and time_part:
+        return _iso(f"{date_part} {time_part} {timezone_name}")
+
+    # Naive ISO: honest about the missing offset.
+    iso_date = _flex_date(date_part)
+    return f"{iso_date}T{time_part}" if time_part else iso_date
+
+
+def _flex_date(value: str | None) -> str:
+    """Normalizes a Flex YYYYMMDD date cell to YYYY-MM-DD."""
+
+    text = (value or "").strip()
+    if len(text) == 8 and text.isdigit():
+        return f"{text[0:4]}-{text[4:6]}-{text[6:8]}"
+    return text
 
 
 class IBServicer(tws_pb2_grpc.TWSAgentServicer):
@@ -843,6 +930,270 @@ class IBServicer(tws_pb2_grpc.TWSAgentServicer):
             context.set_details(str(e))
             return tws_pb2.PositionsResponse()
 
+    def _req_open_orders(self, client_only: bool = False) -> list | dict[str, Any]:
+        """Request currently open orders.
+
+        Always uses reqAllOpenOrders, which TWS serves in read-only mode.
+        reqOpenOrders and reqCompletedOrders are both rejected with error 321
+        there, so client_only is applied as a filter on the full snapshot
+        rather than pushed down to TWS.
+        """
+        if not self.ib.isConnected():
+            return {"code": 0, "error": "Not connected to TWS"}
+
+        self.ib.events["open_orders"] = threading.Event()
+        with self.ib.data_lock:
+            self.ib.data["open_orders"] = []
+            self.ib.data["order_statuses"] = {}
+
+        self.ib.reqAllOpenOrders()
+
+        completed = self.ib.events["open_orders"].wait(timeout=30)
+
+        del self.ib.events["open_orders"]
+        with self.ib.data_lock:
+            data = self.ib.data.pop("open_orders", [])
+            statuses = self.ib.data.pop("order_statuses", {})
+
+        if not completed:
+            return {"code": 0, "error": "Request timeout"}
+        if isinstance(data, dict) and "error" in data:
+            return data
+
+        if client_only:
+            data = [
+                order_data
+                for order_data in data
+                if order_data["order"].clientId == self.ib.clientId
+            ]
+
+        # orderStatus arrives separately and holds the live fill state.
+        for order_data in data:
+            order_data["status"] = statuses.get(order_data["order"].permId, {})
+
+        return data
+
+    def GetOpenOrders(
+        self,
+        request: tws_pb2.OpenOrdersRequest,
+        context: grpc.ServicerContext,
+    ) -> tws_pb2.OpenOrdersResponse:
+        """Get currently open (working) orders"""
+        if not self._check_connection(context):
+            return tws_pb2.OpenOrdersResponse()
+
+        try:
+            data = self._req_open_orders(client_only=request.client_only)
+
+            if isinstance(data, dict) and "error" in data:
+                error_code = data.get("code", 0)
+                error_msg = data.get("error", "")
+                logger.error(
+                    f"IB API error getting open orders: [{error_code}] {error_msg}"
+                )
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(f"[{error_code}] {error_msg}")
+                return tws_pb2.OpenOrdersResponse(orders=[])
+
+            orders = []
+            for order_data in data:
+                contract = order_data["contract"]
+                order = order_data["order"]
+                order_state = order_data["order_state"]
+                status = order_data["status"]
+
+                orders.append(
+                    tws_pb2.OpenOrder(
+                        # Order IDs
+                        order_id=order.orderId,
+                        client_id=order.clientId,
+                        perm_id=order.permId,
+                        parent_id=order.parentId,
+                        # Contract info
+                        con_id=contract.conId,
+                        symbol=contract.symbol,
+                        sec_type=contract.secType,
+                        exchange=contract.exchange,
+                        currency=contract.currency,
+                        local_symbol=contract.localSymbol,
+                        trading_class=contract.tradingClass,
+                        # Order details
+                        action=order.action,
+                        total_quantity=_num(order.totalQuantity),
+                        order_type=order.orderType,
+                        lmt_price=_num(order.lmtPrice),
+                        aux_price=_num(order.auxPrice),
+                        trail_stop_price=_num(order.trailStopPrice),
+                        trailing_percent=_num(order.trailingPercent),
+                        # Live state
+                        status=status.get("status") or order_state.status,
+                        filled_quantity=_num(status.get("filled")),
+                        remaining=_num(status.get("remaining")),
+                        avg_fill_price=_num(status.get("avg_fill_price")),
+                        last_fill_price=_num(status.get("last_fill_price")),
+                        why_held=status.get("why_held", ""),
+                        # Metadata
+                        tif=order.tif,
+                        outside_rth=order.outsideRth,
+                        order_ref=order.orderRef,
+                        account=order.account,
+                    )
+                )
+
+            logger.info(f"Retrieved {len(orders)} open order(s)")
+            return tws_pb2.OpenOrdersResponse(orders=orders)
+        except Exception as e:
+            logger.error(f"GetOpenOrders failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(str(e))
+            return tws_pb2.OpenOrdersResponse()
+
+    def _req_executions(
+        self, request: tws_pb2.ExecutionsRequest
+    ) -> list | dict[str, Any]:
+        """Request execution reports (trade fills).
+
+        Like open orders, this is permitted in read-only mode. TWS only keeps
+        the last 24 hours unless the Trade Log window is open, or the server
+        supports the last_n_days / specific_dates filters.
+        """
+        if not self.ib.isConnected():
+            return {"code": 0, "error": "Not connected to TWS"}
+
+        if not self.pacer.acquire("general"):
+            return {"code": 0, "error": "Rate limit timeout"}
+
+        exec_filter = ExecutionFilter()
+        exec_filter.clientId = request.client_id
+        exec_filter.acctCode = request.account
+        exec_filter.time = request.time
+        exec_filter.symbol = request.symbol
+        exec_filter.secType = request.sec_type
+        exec_filter.exchange = request.exchange
+        exec_filter.side = request.side
+        # Left at their unset defaults these stay off the wire, which keeps
+        # the request compatible with servers older than version 200.
+        if request.last_n_days:
+            exec_filter.lastNDays = request.last_n_days
+        if request.specific_dates:
+            exec_filter.specificDates = list(request.specific_dates)
+
+        req_id = self.ib.start_request()
+        with self.ib.data_lock:
+            self.ib.data["commissions"] = {}
+
+        self.ib.reqExecutions(req_id, exec_filter)
+
+        completed = self.ib.events[req_id].wait(timeout=30)
+
+        with self.ib.data_lock:
+            data = self.ib.data.get(req_id, [])
+
+        if not completed or (isinstance(data, dict) and "error" in data):
+            self.ib.end_request(req_id)
+            with self.ib.data_lock:
+                self.ib.data.pop("commissions", None)
+            if not completed:
+                return {"code": 0, "error": "Request timeout"}
+            return data
+
+        # Commission reports carry no request id and can trail execDetailsEnd,
+        # so give them a brief window to land before joining them on.
+        exec_ids = {entry["execution"].execId for entry in data}
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.ib.data_lock:
+                if exec_ids <= self.ib.data.get("commissions", {}).keys():
+                    break
+            time.sleep(0.05)
+
+        with self.ib.data_lock:
+            commissions = self.ib.data.pop("commissions", {})
+
+        self.ib.end_request(req_id)
+
+        missing = len(exec_ids) - len(exec_ids & commissions.keys())
+        if missing:
+            logger.warning(f"{missing} execution(s) returned without commission data")
+
+        for entry in data:
+            entry["commission"] = commissions.get(entry["execution"].execId)
+
+        return data
+
+    def GetExecutions(
+        self,
+        request: tws_pb2.ExecutionsRequest,
+        context: grpc.ServicerContext,
+    ) -> tws_pb2.ExecutionsResponse:
+        """Get execution reports (trade fills)"""
+        if not self._check_connection(context):
+            return tws_pb2.ExecutionsResponse()
+
+        try:
+            data = self._req_executions(request)
+
+            if isinstance(data, dict) and "error" in data:
+                error_code = data.get("code", 0)
+                error_msg = data.get("error", "")
+                logger.error(
+                    f"IB API error getting executions: [{error_code}] {error_msg}"
+                )
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(f"[{error_code}] {error_msg}")
+                return tws_pb2.ExecutionsResponse(executions=[])
+
+            executions = []
+            for exec_data in data:
+                contract = exec_data["contract"]
+                execution = exec_data["execution"]
+                commission = exec_data["commission"]
+
+                executions.append(
+                    tws_pb2.Execution(
+                        # Identity
+                        exec_id=execution.execId,
+                        executed_at=_iso(execution.time),
+                        account=execution.acctNumber,
+                        # Contract info
+                        con_id=contract.conId,
+                        symbol=contract.symbol,
+                        sec_type=contract.secType,
+                        exchange=contract.exchange,
+                        currency=contract.currency,
+                        local_symbol=contract.localSymbol,
+                        trading_class=contract.tradingClass,
+                        # Fill details
+                        side=_side(execution.side),
+                        quantity=abs(_num(execution.shares)),
+                        price=_num(execution.price),
+                        cum_qty=_num(execution.cumQty),
+                        avg_price=_num(execution.avgPrice),
+                        # Originating order
+                        order_id=execution.orderId,
+                        client_id=execution.clientId,
+                        perm_id=execution.permId,
+                        order_ref=execution.orderRef,
+                        model_code=execution.modelCode,
+                        liquidation=execution.liquidation,
+                        last_liquidity=execution.lastLiquidity,
+                        # Commission
+                        commission=_num(commission.commissionAndFees)
+                        if commission
+                        else 0.0,
+                        commission_currency=commission.currency if commission else "",
+                        realized_pnl=_num(commission.realizedPNL) if commission else 0.0,
+                    )
+                )
+
+            logger.info(f"Retrieved {len(executions)} execution(s)")
+            return tws_pb2.ExecutionsResponse(executions=executions)
+        except Exception as e:
+            logger.error(f"GetExecutions failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(str(e))
+            return tws_pb2.ExecutionsResponse()
+
     def _req_completed_orders(self, api_only: bool = False) -> list | dict[str, Any]:
         """Request completed orders"""
         if not self.ib.isConnected():
@@ -898,9 +1249,13 @@ class IBServicer(tws_pb2_grpc.TWSAgentServicer):
                 order = order_data["order"]
                 order_state = order_data["order_state"]
 
+                total_quantity = _num(order.totalQuantity)
+                filled_quantity = _num(order.filledQuantity)
+
                 orders.append(
                     tws_pb2.CompletedOrder(
-                        # Order IDs
+                        # Order IDs. The completedOrder message carries neither
+                        # an order id nor a client id, so both stay at zero.
                         order_id=order.orderId,
                         client_id=order.clientId,
                         perm_id=order.permId,
@@ -911,31 +1266,29 @@ class IBServicer(tws_pb2_grpc.TWSAgentServicer):
                         exchange=contract.exchange,
                         currency=contract.currency,
                         local_symbol=contract.localSymbol,
-                        # Order details
+                        # Order details. IB reports the filled quantity but not
+                        # the remainder, so derive it.
                         action=order.action,
-                        total_quantity=float(order.totalQuantity),
-                        filled_quantity=float(order.filledQuantity),
-                        remaining=float(order.remaining),
-                        # Pricing
+                        total_quantity=total_quantity,
+                        filled_quantity=filled_quantity,
+                        remaining=max(total_quantity - filled_quantity, 0.0),
+                        # Pricing. avg_fill_price is absent from this message;
+                        # GetExecutions is the source for realized prices.
                         order_type=order.orderType,
-                        lmt_price=order.lmtPrice,
-                        aux_price=order.auxPrice,
-                        avg_fill_price=order.avgFillPrice,
+                        lmt_price=_num(order.lmtPrice),
+                        aux_price=_num(order.auxPrice),
                         # Status
                         status=order_state.status,
                         completed_time=order_state.completedTime,
                         completed_status=order_state.completedStatus,
-                        # Commission
-                        commission=order_state.commissionAndFees
-                        if hasattr(order_state, "commissionAndFees")
-                        else 0.0,
-                        commission_currency=order_state.commissionAndFeesCurrency
-                        if hasattr(order_state, "commissionAndFeesCurrency")
-                        else "",
+                        # Commission is likewise absent here and left unset
+                        # rather than passed through as IB's sentinel value.
+                        commission=_num(order_state.commissionAndFees),
+                        commission_currency=order_state.commissionAndFeesCurrency,
                         # Metadata
                         tif=order.tif,
                         outside_rth=order.outsideRth,
-                        parent_id=order.parentId,
+                        parent_perm_id=order.parentPermId,
                         order_ref=order.orderRef,
                     )
                 )
@@ -1294,6 +1647,155 @@ class IBServicer(tws_pb2_grpc.TWSAgentServicer):
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details(str(e))
             return tws_pb2.WatchlistResponse()
+
+    def _parse_flex_statement(
+        self,
+        file_path: str,
+        level: str = "ORDER",
+        symbol: str = "",
+        timezone_name: str = "",
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """Parse an IBKR Activity Flex trades export.
+
+        Returns (rows, coverage). Values are normalized to match the live
+        execution feed: BUY/SELL sides, positive quantities, ISO 8601
+        timestamps -- anchored to UTC only when timezone_name is supplied,
+        since IBKR omits the zone from the export.
+        """
+
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(
+                f"Flex statement not found: {file_path}. Download the Trades "
+                "section of an Activity Flex query as CSV and save it there."
+            )
+
+        with open(file_path, newline="", encoding="utf-8-sig") as handle:
+            # restval keeps short rows yielding strings rather than None, so
+            # every value below is safe to treat as text.
+            reader = csv.DictReader(handle, restval="")
+            if not reader.fieldnames or "LevelOfDetail" not in reader.fieldnames:
+                raise ValueError(
+                    f"{file_path} does not look like a Flex trades export "
+                    "(no LevelOfDetail column). Check the query's Trades "
+                    "section and output format."
+                )
+            records = list(reader)
+
+        levels = {r.get("LevelOfDetail", "") for r in records}
+        if level and level.upper() != "ALL":
+            records = [
+                r for r in records if r.get("LevelOfDetail", "").upper() == level.upper()
+            ]
+            if not records and levels:
+                found = ", ".join(sorted(x for x in levels if x)) or "none"
+                raise ValueError(
+                    f"No rows at level '{level}'; the export contains: {found}. "
+                    "Set 'Level of Detail' to Order in the Flex query."
+                )
+
+        if symbol:
+            records = [r for r in records if r.get("Symbol", "") == symbol]
+
+        rows = []
+        for record in records:
+            quantity = _csv_float(record.get("Quantity"))
+            rows.append(
+                {
+                    "account": record.get("ClientAccountID", ""),
+                    "trade_id": record.get("TradeID", ""),
+                    "ib_order_id": record.get("IBOrderID", ""),
+                    "order_time": _flex_datetime(record.get("OrderTime"), timezone_name),
+                    "executed_at": _flex_datetime(record.get("DateTime"), timezone_name),
+                    "trade_date": _flex_date(record.get("TradeDate")),
+                    "settle_date": _flex_date(record.get("SettleDateTarget")),
+                    "symbol": record.get("Symbol", ""),
+                    "con_id": int(_csv_float(record.get("Conid"))),
+                    "sec_type": record.get("AssetClass", ""),
+                    "description": record.get("Description", ""),
+                    "isin": record.get("ISIN", ""),
+                    "listing_exchange": record.get("ListingExchange", ""),
+                    "exchange": record.get("Exchange", ""),
+                    "currency": record.get("CurrencyPrimary", ""),
+                    "side": _side(record.get("Buy/Sell", "")),
+                    "quantity": abs(quantity),
+                    "price": _csv_float(record.get("TradePrice")),
+                    "gross_amount": _csv_float(record.get("TradeMoney")),
+                    "proceeds": _csv_float(record.get("Proceeds")),
+                    "commission": _csv_float(record.get("IBCommission")),
+                    "commission_currency": record.get("IBCommissionCurrency", ""),
+                    "taxes": _csv_float(record.get("Taxes")),
+                    "net_cash": _csv_float(record.get("NetCash")),
+                    "realized_pnl": _csv_float(record.get("FifoPnlRealized")),
+                    "mtm_pnl": _csv_float(record.get("MtmPnl")),
+                    "fx_rate_to_base": _csv_float(record.get("FXRateToBase")),
+                    "order_type": record.get("OrderType", ""),
+                    "open_close": record.get("Open/CloseIndicator", ""),
+                    "transaction_type": record.get("TransactionType", ""),
+                    "notes": record.get("Notes/Codes", ""),
+                    "level_of_detail": record.get("LevelOfDetail", ""),
+                    "underlying_symbol": record.get("UnderlyingSymbol", ""),
+                    "put_call": record.get("Put/Call", ""),
+                    "strike": _csv_float(record.get("Strike")),
+                    "expiry": record.get("Expiry", ""),
+                    "multiplier": record.get("Multiplier", ""),
+                }
+            )
+
+        dates = sorted(r["trade_date"] for r in rows if r["trade_date"])
+        coverage = {
+            "from_date": dates[0] if dates else "",
+            "to_date": dates[-1] if dates else "",
+        }
+        return rows, coverage
+
+    def GetTradeHistory(
+        self,
+        request: tws_pb2.TradeHistoryRequest,
+        context: grpc.ServicerContext,
+    ) -> tws_pb2.TradeHistoryResponse:
+        """Get finished-order history from a saved Flex statement"""
+        try:
+            from settings import FLEX_STATEMENT_PATH, FLEX_TIMEZONE
+
+            statement_path = request.statement_path or FLEX_STATEMENT_PATH
+            level = request.level or "ORDER"
+
+            logger.info(f"Reading Flex statement from: {statement_path}")
+            if not FLEX_TIMEZONE:
+                logger.warning(
+                    "flex.timezone is unset, so statement timestamps are returned "
+                    "without an offset. Set it to the Flex query's timezone to get "
+                    "UTC timestamps comparable with the live execution feed."
+                )
+
+            rows, coverage = self._parse_flex_statement(
+                statement_path,
+                level=level,
+                symbol=request.symbol,
+                timezone_name=FLEX_TIMEZONE,
+            )
+
+            orders = [tws_pb2.TradeOrder(**row) for row in rows]
+
+            logger.info(f"Parsed {len(orders)} order(s) from Flex statement")
+            return tws_pb2.TradeHistoryResponse(
+                orders=orders,
+                statement_path=statement_path,
+                from_date=coverage["from_date"],
+                to_date=coverage["to_date"],
+                when_generated="",
+            )
+
+        except (FileNotFoundError, ValueError) as e:
+            logger.error(f"GetTradeHistory failed: {e}")
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return tws_pb2.TradeHistoryResponse()
+        except Exception as e:
+            logger.error(f"GetTradeHistory failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(str(e))
+            return tws_pb2.TradeHistoryResponse()
 
 
 def serve() -> None:

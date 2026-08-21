@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import logging
 import threading
+from decimal import Decimal
 from typing import Any
 
 from ibapi.client import EClient
+from ibapi.commission_and_fees_report import CommissionAndFeesReport
 from ibapi.common import BarData, TickAttrib
+from ibapi.const import NO_VALID_ID
 from ibapi.contract import Contract, ContractDescription, ContractDetails
+from ibapi.execution import Execution
 from ibapi.order import Order
 from ibapi.order_state import OrderState
 from ibapi.ticktype import TickType
@@ -218,6 +222,96 @@ class IBClient(EWrapper, EClient):
         if "positions" in self.events:
             self.events["positions"].set()
 
+    def openOrder(
+        self, orderId: int, contract: Contract, order: Order, orderState: OrderState
+    ) -> None:
+        """Handles open order responses."""
+
+        if "open_orders" not in self.events:
+            return
+        with self.data_lock:
+            self._bucket("open_orders").append(
+                {
+                    "contract": contract,
+                    "order": order,
+                    "order_state": orderState,
+                }
+            )
+
+    def orderStatus(
+        self,
+        orderId: int,
+        status: str,
+        filled: Decimal,
+        remaining: Decimal,
+        avgFillPrice: float,
+        permId: int,
+        parentId: int,
+        lastFillPrice: float,
+        clientId: int,
+        whyHeld: str,
+        mktCapPrice: float,
+    ) -> None:
+        """Handles order status updates.
+
+        These carry the live fill state that openOrder omits. They also fire
+        unsolicited, so they are only collected while a caller has staged the
+        accumulator.
+        """
+
+        with self.data_lock:
+            statuses = self.data.get("order_statuses")
+            if not isinstance(statuses, dict):
+                return
+            statuses[permId] = {
+                "status": status,
+                "filled": filled,
+                "remaining": remaining,
+                "avg_fill_price": avgFillPrice,
+                "last_fill_price": lastFillPrice,
+                "why_held": whyHeld,
+            }
+
+    def openOrderEnd(self) -> None:
+        """Handles the end of open order responses."""
+
+        if "open_orders" in self.events:
+            self.events["open_orders"].set()
+
+    def execDetails(self, reqId: int, contract: Contract, execution: Execution) -> None:
+        """Handles execution (trade fill) responses."""
+
+        if reqId not in self.events:
+            return
+        with self.data_lock:
+            self._bucket(reqId).append(
+                {
+                    "contract": contract,
+                    "execution": execution,
+                }
+            )
+
+    def execDetailsEnd(self, reqId: int) -> None:
+        """Handles the end of execution responses."""
+
+        if reqId in self.events:
+            self.events[reqId].set()
+
+    def commissionAndFeesReport(
+        self, commissionAndFeesReport: CommissionAndFeesReport
+    ) -> None:
+        """Handles commission reports.
+
+        These arrive without a request id and can trail execDetailsEnd, so
+        they are collected into a standing map keyed by execution id.
+        """
+
+        with self.data_lock:
+            commissions = self.data.get("commissions")
+            if not isinstance(commissions, dict):
+                return
+            commissions[commissionAndFeesReport.execId] = commissionAndFeesReport
+
     def completedOrder(
         self, contract: Contract, order: Order, orderState: OrderState
     ) -> None:
@@ -297,3 +391,18 @@ class IBClient(EWrapper, EClient):
             with self.data_lock:
                 self.data[reqId] = {"code": errorCode, "error": errorString}
             self.events[reqId].set()  # Ensure we don't block forever
+            return
+
+        if reqId == NO_VALID_ID:
+            # Rejections such as read-only mode arrive with no request id, so
+            # keyed requests would otherwise block until their timeout and
+            # report that instead of the real cause.
+            self._fail_keyed_requests(errorCode, errorString)
+
+    def _fail_keyed_requests(self, errorCode: int, errorString: str) -> None:
+        """Completes every string-keyed request in flight with an error."""
+
+        for key in [key for key in self.events if isinstance(key, str)]:
+            with self.data_lock:
+                self.data[key] = {"code": errorCode, "error": errorString}
+            self.events[key].set()

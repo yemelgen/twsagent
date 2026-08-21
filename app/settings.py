@@ -19,6 +19,9 @@ elif sys.platform == "darwin":  # macOS
 else:  # Linux and others
     DEFAULT_WATCHLIST_PATH = os.path.join(HOME_PATH, "Jts", "export.csv")
 
+# Where to look for the Flex statement CSV dropped in by the user
+DEFAULT_FLEX_STATEMENT_PATH = os.path.join(HOME_PATH, "Jts", "trades.csv")
+
 # Load settings from settings.ini with defaults
 config = configparser.ConfigParser()
 config.read_dict(
@@ -27,6 +30,7 @@ config.read_dict(
         "tws": {"host": "127.0.0.1", "port": "7497", "client_id": "1"},
         "logging": {"path": DEFAULT_LOG_PATH, "filename": "twsagent.log"},
         "watchlist": {"export_path": DEFAULT_WATCHLIST_PATH},
+        "flex": {"statement_path": DEFAULT_FLEX_STATEMENT_PATH, "timezone": ""},
         "pacing": {
             "historical_max_requests": "50",
             "historical_window_seconds": "600",
@@ -68,8 +72,7 @@ PACING_GENERAL_INTERVAL = float(
     or config.get("pacing", "general_min_interval_seconds")
 )
 PACING_CONTRACT_MAX = int(
-    os.environ.get("PACING_CONTRACT_MAX")
-    or config.get("pacing", "contract_max_requests")
+    os.environ.get("PACING_CONTRACT_MAX") or config.get("pacing", "contract_max_requests")
 )
 PACING_CONTRACT_WINDOW = float(
     os.environ.get("PACING_CONTRACT_WINDOW")
@@ -80,15 +83,23 @@ PACING_CONTRACT_WINDOW = float(
 IBAPI_LOG_LEVEL = os.environ.get("IBAPI_LOG_LEVEL", "WARNING")
 
 # Logging configuration
-LOG_PATH = config.get("logging", "path").format(
-    home=HOME_PATH, project_root=PROJECT_ROOT
-)
+LOG_PATH = config.get("logging", "path").format(home=HOME_PATH, project_root=PROJECT_ROOT)
 LOG_FILE = os.path.join(LOG_PATH, config.get("logging", "filename"))
 
 # Watchlist export path
 WATCHLIST_EXPORT_PATH = config.get("watchlist", "export_path").format(
     home=HOME_PATH, project_root=PROJECT_ROOT
 )
+
+# Flex statement path
+FLEX_STATEMENT_PATH = config.get("flex", "statement_path").format(
+    home=HOME_PATH, project_root=PROJECT_ROOT
+)
+
+# Timezone the Flex query writes its timestamps in. IBKR omits the zone from
+# the export, so without this the timestamps cannot be resolved to UTC and are
+# returned naive. Set it to match the query's configured timezone.
+FLEX_TIMEZONE = os.environ.get("FLEX_TIMEZONE") or config.get("flex", "timezone")
 
 # Ensure the log directory exists
 if not os.path.exists(LOG_PATH):

@@ -13,7 +13,7 @@ A gRPC-based service that provides a modern RPC interface to Interactive Brokers
 - Option chain retrieval (expirations and strikes)
 - Wall Street Horizon corporate events (earnings, dividends, splits, etc.)
 - Watchlist export parsing (read TWS watchlist from export.csv)
-- Portfolio positions and completed orders
+- Portfolio positions, open orders, executions, and completed orders
 - Market scanner functionality
 - Built-in IB API rate limiting (pacing) at the service level
 
@@ -50,6 +50,17 @@ Make sure TWS or IB Gateway is running and API connections are enabled:
 - TWS Live Trading: Port 7496
 - Gateway Paper Trading: Port 4002
 - Gateway Live Trading: Port 4001
+
+#### Read-Only API mode
+
+Global Configuration > API > Settings has a 'Read-Only API' checkbox. Leaving
+it checked is recommended: every RPC in this service is a read, and read-only
+mode makes it impossible for a bug to place or cancel an order.
+
+One request is affected. TWS rejects `reqCompletedOrders` in read-only mode
+with error 321 and pops a dialog, so `GetCompletedOrders` only works with the
+checkbox cleared. Use `GetOpenOrders` and `GetExecutions` instead -- both are
+served in read-only mode and together cover working orders and fills.
 
 ### 3. Start the gRPC Server
 
@@ -191,13 +202,54 @@ python examples/download_positions.py
 python examples/download_positions.py -o positions.json
 ```
 
-### Download Completed Orders
+### Download Orders and Trades
 
 ```bash
-python examples/download_orders.py
-python examples/download_orders.py --api-only
-python examples/download_orders.py --format flat -o orders.json
+# Working orders, including ones placed manually in TWS
+python examples/download_orders.py open
+python examples/download_orders.py open --client-only
+
+# Trade fills. TWS serves the last 24 hours by default; --last-n-days and
+# --date need TWS 10.30+, and neither reaches back more than a few days.
+python examples/download_orders.py executions
+python examples/download_orders.py executions --last-n-days 7 --format summary
+python examples/download_orders.py executions --symbol AAPL -o fills.json
+
+# Terminal-state orders. Requires 'Read-Only API' to be unchecked in TWS.
+python examples/download_orders.py completed --api-only
 ```
+
+### Download Trade History (Flex)
+
+Finished-order history, served from a file on disk the same way the watchlist
+is. Nothing here touches TWS, so it works with TWS closed and is unaffected by
+read-only mode.
+
+Create an *Activity Flex* query in Client Portal (Performance & Reports > Flex
+Queries, not Statements) with the Trades section enabled, 'Level of Detail' set
+to Order, and format CSV. Run it, download the file, and save it to the path in
+`settings.ini` (`[flex] statement_path`, default `~/Jts/trades.csv`). The date
+range lives in the query definition. Refresh the file for newer history.
+
+```bash
+python examples/download_trade_history.py -o trades.csv
+python examples/download_trade_history.py --symbol AAPL --format summary
+python examples/download_trade_history.py --statement-path ~/Downloads/flex.csv
+```
+
+**Set `[flex] timezone`.** IBKR omits the UTC offset from the export, so
+timestamps cannot be resolved without knowing the query's timezone. Left blank,
+the service returns naive timestamps rather than guessing; set it to match the
+query (Client Portal > Flex Queries > Date/Time), e.g. `America/New_York`.
+
+`GetTradeHistory` and `GetExecutions` share field names, units, and
+vocabularies so historical and live rows can land in one table: `account`,
+`con_id`, `symbol`, `sec_type`, `currency`, `exchange`, `side` (BUY/SELL),
+`quantity` (positive), `price`, `executed_at` (ISO 8601), `commission`,
+`commission_currency`, `realized_pnl`.
+
+At Order level IBKR leaves `trade_id` blank -- use `ib_order_id` as the dedup
+key.
 
 ### Download Watchlist
 
