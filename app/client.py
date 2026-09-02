@@ -13,6 +13,7 @@ from ibapi.commission_and_fees_report import CommissionAndFeesReport
 from ibapi.common import BarData, TickAttrib
 from ibapi.const import NO_VALID_ID
 from ibapi.contract import Contract, ContractDescription, ContractDetails
+from ibapi.errors import NOT_CONNECTED
 from ibapi.execution import Execution
 from ibapi.order import Order
 from ibapi.order_state import OrderState
@@ -399,10 +400,33 @@ class IBClient(EWrapper, EClient):
             # report that instead of the real cause.
             self._fail_keyed_requests(errorCode, errorString)
 
+    def connectionClosed(self) -> None:
+        """Handles TWS dropping the API socket.
+
+        Requests already sent will never be answered, so they are failed here.
+        Left alone they block until their own timeouts, which reports a rate
+        limit that never happened and charges the pacer a backoff for it.
+        """
+
+        logger.error("TWS closed the API connection")
+        self.connection_ready.clear()
+        self._fail_requests(list(self.events), NOT_CONNECTED.code(), NOT_CONNECTED.msg())
+
     def _fail_keyed_requests(self, errorCode: int, errorString: str) -> None:
         """Completes every string-keyed request in flight with an error."""
 
-        for key in [key for key in self.events if isinstance(key, str)]:
+        self._fail_requests(
+            [key for key in self.events if isinstance(key, str)], errorCode, errorString
+        )
+
+    def _fail_requests(
+        self, keys: list[int | str], errorCode: int, errorString: str
+    ) -> None:
+        """Completes the named requests with an error."""
+
+        for key in keys:
             with self.data_lock:
                 self.data[key] = {"code": errorCode, "error": errorString}
-            self.events[key].set()
+            event = self.events.get(key)
+            if event is not None:
+                event.set()

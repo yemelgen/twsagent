@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -28,6 +29,9 @@ IB = IBClient()
 
 # IB reports absent numeric fields as type-max sentinels rather than null.
 UNSET_VALUES = (UNSET_DOUBLE, UNSET_INTEGER, UNSET_LONG, UNSET_DECIMAL)
+
+# TWS rejects request fields carrying anything outside printable ASCII.
+_UNSEARCHABLE = re.compile(r"[^\x20-\x7E]")
 
 
 def _num(value: Any) -> float:
@@ -1334,6 +1338,15 @@ class IBServicer(tws_pb2_grpc.TWSAgentServicer):
 
         pattern = request.pattern
         if not pattern:
+            return tws_pb2.SymbolSearchResponse()
+
+        # TWS answers a pattern byte outside printable ASCII with error 10363
+        # and then closes the API socket, taking every other request down with
+        # it, so the request is refused here instead.
+        if _UNSEARCHABLE.search(pattern):
+            logger.warning(f"Symbol search refused unsearchable pattern {pattern!r}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details("Pattern must be printable ASCII")
             return tws_pb2.SymbolSearchResponse()
 
         data = self._req_matching_symbols(pattern)
