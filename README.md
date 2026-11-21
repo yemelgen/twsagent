@@ -134,10 +134,12 @@ general_min_interval_seconds = 1.0
 
 The service enforces IB API pacing rules at the service level to prevent violations:
 
-- **Historical data**: Max 50 requests per 10-minute sliding window, plus a 15-second gap between identical requests
+- **Historical data**: Max 50 requests per 10-minute sliding window by default, plus a 15-second gap between identical requests and a per-contract burst limit
 - **General requests**: Minimum 1-second interval between any IB API calls
 
 These limits are configurable via the `[pacing]` section in `settings.ini` or environment variables (`PACING_HIST_MAX`, `PACING_HIST_WINDOW`, `PACING_IDENTICAL_GAP`, `PACING_GENERAL_INTERVAL`).
+
+IBKR's hard limit of 60 historical requests per 10 minutes applies to bars of 30 seconds or less. For bars of 1 minute and larger the hard limit is lifted and a "soft" throttle applies instead: IBKR publishes no number for it, slows clients that ask for too much, and can disconnect them. The limiter does not look at the bar size, so `historical_max_requests` has to suit the smallest bars any caller requests. The shipped `settings.ini` sets it to 100 because every current caller requests 1-minute bars or larger. Keep it under 60 if small bars are requested, and raise it only in steps while watching the log.
 
 ### Watchlist Export
 
